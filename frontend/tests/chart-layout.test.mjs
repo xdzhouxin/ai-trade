@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+
+const source = fs.readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8')
+assert.match(source, /ref="klineElement"/)
+assert.match(source, /ref="indicatorElement"/)
+assert.doesNotMatch(source, /ref="volumeElement"/)
+assert.doesNotMatch(source, /ref="macdElement"/)
+assert.equal((source.match(/class="subchart"/g) || []).length, 2)
+assert.match(source, /replaceMerge: \['series'\]/)
+assert.match(source, /日K/)
+assert.match(source, /周K/)
+assert.match(source, /月K/)
+assert.match(source, /showMA5/)
+assert.match(source, /成交量/)
+assert.match(source, /MACD/)
+assert.match(source, /KDJ/)
+assert.match(source, /changeVisibleWindow\('in'\)/)
+assert.match(source, /changeVisibleWindow\('out'\)/)
+assert.match(source, /syncZoomRange/)
+assert.match(source, /zoomRange/)
+console.log('chart layout contract passed')
