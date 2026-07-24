@@ -11,10 +11,13 @@ from sqlalchemy.orm import Session
 
 from app.db import SessionLocal, init_db
 from app.config import settings
-from app.models import AnalysisHit, AnalysisRun, DailyBar, Index, Indicator
+from app.models import AnalysisHit, AnalysisRun, DailyBar, Index, Indicator, IndexScoreSnapshot
 from app.providers import AkShareProvider
-from app.schemas import BarResponse, IndexResponse, IndicatorResponse, JobResponse
-from app.services import analyze_indices, calculate_indicators, choose_sync_start, seed_indices, sync_index
+from app.schemas import BarResponse, IndexResponse, IndexScoreHistoryResponse, IndexScoreResponse, IndexStrategyBacktestResponse, IndicatorResponse, JobResponse, ScoreBacktestResponse
+from app.scoring import calculate_index_score
+from app.score_backtest import calculate_score_backtest
+from app.services import analyze_indices, calculate_indicators, choose_sync_start, persist_score_history, seed_indices, sync_index
+from app.strategy_backtest import DEFAULT_FEE_RATE, DEFAULT_INITIAL_CASH, DEFAULT_SLIPPAGE_RATE, calculate_strategy_backtest
 
 app = FastAPI(title="AI Trade Assistant", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -81,6 +84,122 @@ def get_indicators(code: str, from_: Optional[date] = Query(None, alias="from"),
     return [IndicatorResponse(date=item.trade_date, dif=item.dif, dea=item.dea, histogram=item.histogram) for item in session.scalars(query)]
 
 
+@app.get("/api/indices/{code}/score", response_model=IndexScoreResponse)
+def get_index_score(code: str, session: Session = Depends(get_session)):
+    index = find_index(code, session)
+    snapshot = session.scalar(
+        select(IndexScoreSnapshot)
+        .where(IndexScoreSnapshot.index_id == index.id)
+        .order_by(IndexScoreSnapshot.trade_date.desc())
+    )
+    if snapshot:
+        return IndexScoreResponse(
+            code=index.code,
+            name=index.name,
+            score_date=snapshot.trade_date,
+            available=True,
+            total_score=snapshot.total_score,
+            action=snapshot.action,
+            conclusion=snapshot.conclusion,
+            factors=json.loads(snapshot.factors_json),
+        )
+    bars = list(session.scalars(select(DailyBar).where(DailyBar.index_id == index.id).order_by(DailyBar.trade_date)))
+    score = calculate_index_score(bars)
+    return IndexScoreResponse(
+        code=index.code,
+        name=index.name,
+        score_date=bars[-1].trade_date if bars else None,
+        **score,
+    )
+
+
+@app.get("/api/indices/{code}/score/history", response_model=IndexScoreHistoryResponse)
+def get_index_score_history(code: str, session: Session = Depends(get_session)):
+    index = find_index(code, session)
+    snapshots = list(session.scalars(select(IndexScoreSnapshot).where(IndexScoreSnapshot.index_id == index.id).order_by(IndexScoreSnapshot.trade_date)))
+    return IndexScoreHistoryResponse(
+        code=index.code,
+        name=index.name,
+        items=[
+            {
+                "date": snapshot.trade_date,
+                "available": True,
+                "total_score": snapshot.total_score,
+                "action": snapshot.action,
+                "conclusion": snapshot.conclusion,
+                "factors": json.loads(snapshot.factors_json),
+            }
+            for snapshot in snapshots
+        ],
+    )
+
+
+@app.get("/api/indices/{code}/strategy-backtest", response_model=IndexStrategyBacktestResponse)
+def get_index_strategy_backtest(
+    code: str,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    initial_cash: float = DEFAULT_INITIAL_CASH,
+    fee_rate: float = DEFAULT_FEE_RATE,
+    slippage_rate: float = DEFAULT_SLIPPAGE_RATE,
+    session: Session = Depends(get_session),
+):
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(status_code=422, detail="start_date must not be after end_date")
+    index = find_index(code, session)
+    snapshots = list(
+        session.scalars(
+            select(IndexScoreSnapshot)
+            .where(IndexScoreSnapshot.index_id == index.id)
+            .order_by(IndexScoreSnapshot.trade_date)
+        )
+    )
+    bars = list(
+        session.scalars(
+            select(DailyBar)
+            .where(DailyBar.index_id == index.id)
+            .order_by(DailyBar.trade_date)
+        )
+    )
+    try:
+        result = calculate_strategy_backtest(
+            snapshots,
+            bars,
+            start_date=start_date,
+            end_date=end_date,
+            initial_cash=initial_cash,
+            fee_rate=fee_rate,
+            slippage_rate=slippage_rate,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return IndexStrategyBacktestResponse(code=index.code, name=index.name, **result)
+
+
+@app.get("/api/score-backtest", response_model=ScoreBacktestResponse)
+def get_score_backtest(session: Session = Depends(get_session)):
+    snapshots = list(
+        session.scalars(
+            select(IndexScoreSnapshot)
+            .join(Index, IndexScoreSnapshot.index_id == Index.id)
+            .where(Index.enabled.is_(True))
+            .order_by(IndexScoreSnapshot.index_id, IndexScoreSnapshot.trade_date)
+        )
+    )
+    bars = list(
+        session.scalars(
+            select(DailyBar)
+            .join(Index, DailyBar.index_id == Index.id)
+            .where(Index.enabled.is_(True))
+            .order_by(DailyBar.index_id, DailyBar.trade_date)
+        )
+    )
+    bars_by_index: dict[int, list[DailyBar]] = {}
+    for bar in bars:
+        bars_by_index.setdefault(bar.index_id, []).append(bar)
+    return ScoreBacktestResponse(**calculate_score_backtest(snapshots, bars_by_index))
+
+
 @app.get("/api/screenings")
 def get_screenings(rule: Optional[str] = None, as_of: Optional[date] = None, session: Session = Depends(get_session)):
     query = select(AnalysisHit, AnalysisRun, Index).join(AnalysisRun, AnalysisHit.run_id == AnalysisRun.id).join(Index, AnalysisHit.index_id == Index.id).order_by(AnalysisHit.trade_date.desc())
@@ -107,6 +226,7 @@ def run_job(kind: str, session: Session) -> AnalysisRun:
                 start = choose_sync_start(earliest.trade_date if earliest else None, latest.trade_date if latest else None, settings.history_start_date)
                 run.processed_count += sync_index(session, index, provider, start=start)
                 calculate_indicators(session, index)
+                persist_score_history(session, index)
             run.status = "success"
     except Exception as exc:
         run.status = "failed"
