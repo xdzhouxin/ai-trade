@@ -8,8 +8,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.indicators import macd
-from app.models import AnalysisHit, AnalysisRun, DailyBar, Index, Indicator
+from app.models import AnalysisHit, AnalysisRun, DailyBar, Index, Indicator, IndexScoreSnapshot
 from app.providers import DEFAULT_INDICES, DataProvider, IndexInfo
+from app.scoring import SUPPORTED_ALGORITHM_VERSIONS, calculate_score_history
 from app.screening import recent_above_water_cross, thirty_day_growth
 
 
@@ -54,6 +55,36 @@ def calculate_indicators(session: Session, index: Index) -> int:
             session.add(Indicator(index_id=index.id, trade_date=bar.trade_date, dif=result["dif"], dea=result["dea"], histogram=result["histogram"]))
     session.commit()
     return len(values)
+
+
+def persist_score_history(session: Session, index: Index) -> int:
+    bars = list(session.scalars(select(DailyBar).where(DailyBar.index_id == index.id).order_by(DailyBar.trade_date)))
+    existing_by_key = {
+        (item.algorithm_version, item.trade_date): item
+        for item in session.scalars(select(IndexScoreSnapshot).where(IndexScoreSnapshot.index_id == index.id))
+    }
+    histories = {version: calculate_score_history(bars, algorithm_version=version) for version in SUPPORTED_ALGORITHM_VERSIONS}
+    score_keys = {(version, score["date"]) for version, history in histories.items() for score in history}
+    for key, snapshot in existing_by_key.items():
+        if key not in score_keys:
+            session.delete(snapshot)
+    for version, history in histories.items():
+        for score in history:
+            snapshot = existing_by_key.get((version, score["date"]))
+            values = {
+                "algorithm_version": version,
+                "total_score": score["total_score"],
+                "action": score["action"],
+                "conclusion": score["conclusion"],
+                "factors_json": json.dumps(score["factors"], ensure_ascii=False),
+            }
+            if snapshot:
+                for field, value in values.items():
+                    setattr(snapshot, field, value)
+            else:
+                session.add(IndexScoreSnapshot(index_id=index.id, trade_date=score["date"], **values))
+    session.commit()
+    return sum(len(history) for history in histories.values())
 
 
 def analyze_indices(session: Session, as_of: Optional[date] = None) -> AnalysisRun:

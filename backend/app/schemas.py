@@ -39,9 +39,17 @@ class ScoreFactorResponse(BaseModel):
     detail: str
 
 
+class ScoreModelResponse(BaseModel):
+    version: str
+    label: str
+    description: str
+    is_default: bool = False
+
+
 class IndexScoreResponse(BaseModel):
     code: str
     name: str
+    algorithm_version: str = "v2"
     score_date: Optional[date] = None
     available: bool
     total_score: Optional[int] = None
@@ -53,6 +61,7 @@ class IndexScoreResponse(BaseModel):
 
 class ScoreHistoryItemResponse(BaseModel):
     date: date
+    algorithm_version: str = "v2"
     available: bool
     total_score: int
     action: str
@@ -63,6 +72,7 @@ class ScoreHistoryItemResponse(BaseModel):
 class IndexScoreHistoryResponse(BaseModel):
     code: str
     name: str
+    algorithm_version: str = "v2"
     items: list[ScoreHistoryItemResponse] = []
 
 
@@ -140,6 +150,15 @@ class StrategyBacktestSummaryResponse(BaseModel):
     average_holding_days: Optional[float] = None
 
 
+class StrategyAllocationSummaryResponse(BaseModel):
+    ending_equity: float
+    total_return: float
+    annualized_return: Optional[float] = None
+    max_drawdown: Optional[float] = None
+    rebalance_count: int
+    average_exposure: Optional[float] = None
+
+
 class StrategyBacktestBenchmarkResponse(BaseModel):
     ending_equity: float
     total_return: float
@@ -150,6 +169,8 @@ class StrategyBacktestBenchmarkResponse(BaseModel):
 class StrategyBacktestEquityPointResponse(BaseModel):
     date: date
     equity: float
+    allocation_equity: Optional[float] = None
+    allocation_position_ratio: Optional[float] = None
     benchmark_equity: Optional[float] = None
     positioned: bool
 
@@ -169,8 +190,10 @@ class StrategyBacktestTradeResponse(BaseModel):
 class IndexStrategyBacktestResponse(BaseModel):
     code: str
     name: str
+    algorithm_version: str = "v2"
     config: StrategyBacktestConfigResponse
     summary: StrategyBacktestSummaryResponse
+    allocation_summary: Optional[StrategyAllocationSummaryResponse] = None
     benchmark: Optional[StrategyBacktestBenchmarkResponse] = None
     equity_curve: list[StrategyBacktestEquityPointResponse] = []
     trades: list[StrategyBacktestTradeResponse] = []

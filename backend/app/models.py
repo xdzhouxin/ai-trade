@@ -48,6 +48,20 @@ class Indicator(Base):
     histogram: Mapped[float] = mapped_column(Float)
 
 
+class IndexScoreSnapshot(Base):
+    __tablename__ = "index_score_snapshots"
+    __table_args__ = (UniqueConstraint("index_id", "trade_date", "algorithm_version", name="uq_index_score_snapshot_version_date"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    index_id: Mapped[int] = mapped_column(ForeignKey("indices.id"), index=True)
+    trade_date: Mapped[date] = mapped_column(Date, index=True)
+    algorithm_version: Mapped[str] = mapped_column(String(16), default="v2", index=True)
+    total_score: Mapped[int] = mapped_column(Integer)
+    action: Mapped[str] = mapped_column(String(16))
+    conclusion: Mapped[str] = mapped_column(String(32))
+    factors_json: Mapped[str] = mapped_column(Text)
+
+
 class ScreeningRule(Base):
     __tablename__ = "screening_rules"
 
@@ -80,4 +94,3 @@ class AnalysisHit(Base):
     index_id: Mapped[int] = mapped_column(ForeignKey("indices.id"), index=True)
     trade_date: Mapped[date] = mapped_column(Date)
     metrics_json: Mapped[str] = mapped_column(Text, default="{}")
-

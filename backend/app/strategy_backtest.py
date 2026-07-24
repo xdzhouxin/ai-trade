@@ -15,6 +15,18 @@ BUY_SCORE = 80
 SELL_SCORE = 39
 
 
+def _allocation_for_score(score: int) -> float:
+    if score >= 80:
+        return 1.0
+    if score >= 70:
+        return 0.9
+    if score >= 60:
+        return 0.8
+    if score >= 40:
+        return 0.65
+    return 0.5
+
+
 def _field(item: Any, name: str, default: Any = None) -> Any:
     return item.get(name, default) if isinstance(item, Mapping) else getattr(item, name, default)
 
@@ -113,6 +125,7 @@ def _unavailable_result(config: dict[str, Any], message: str) -> dict[str, Any]:
             "win_rate": None,
             "average_holding_days": None,
         },
+        "allocation_summary": None,
         "benchmark": None,
         "equity_curve": [],
         "trades": [],
@@ -209,6 +222,11 @@ def calculate_strategy_backtest(
     benchmark_equities: list[float] = []
     cash = initial_cash
     units = 0.0
+    allocation_cash = initial_cash
+    allocation_units = 0.0
+    allocation_rebalance_count = 0
+    allocation_exposures: list[float] = []
+    allocation_equities: list[float] = []
     entry_cost: float | None = None
     entry_bar_position: int | None = None
     pending_signal: tuple[date, int] | None = None
@@ -269,6 +287,29 @@ def calculate_strategy_backtest(
                 units = 0.0
                 entry_cost = None
                 entry_bar_position = None
+
+            if open_price is not None and close_price is not None:
+                target_ratio = _allocation_for_score(score)
+                allocation_open_equity = _finite_value(allocation_cash + allocation_units * open_price, "allocation open equity")
+                current_position_value = _finite_value(allocation_units * open_price, "allocation position value")
+                target_position_value = _finite_value(allocation_open_equity * target_ratio, "allocation target value")
+                position_gap = _finite_value(target_position_value - current_position_value, "allocation position gap")
+                if position_gap > max(allocation_open_equity * 0.02, 1e-9):
+                    execution_price = _finite_value(open_price * (1 + slippage_rate), "allocation buy execution price")
+                    cost_per_unit = _finite_value(execution_price * (1 + fee_rate), "allocation buy cost per unit")
+                    buy_units = min(_finite_value(position_gap / cost_per_unit, "allocation buy units"), _finite_value(allocation_cash / cost_per_unit, "allocation affordable units"))
+                    if buy_units > 0:
+                        allocation_units = _finite_value(allocation_units + buy_units, "allocation units")
+                        allocation_cash = _finite_value(allocation_cash - buy_units * cost_per_unit, "allocation cash")
+                        allocation_rebalance_count += 1
+                elif position_gap < -max(allocation_open_equity * 0.02, 1e-9):
+                    execution_price = _finite_value(open_price * (1 - slippage_rate), "allocation sell execution price")
+                    sell_units = min(allocation_units, _finite_value(abs(position_gap) / execution_price, "allocation sell units"))
+                    if sell_units > 0:
+                        gross_proceeds = _finite_value(sell_units * execution_price, "allocation gross proceeds")
+                        allocation_cash = _finite_value(allocation_cash + gross_proceeds * (1 - fee_rate), "allocation cash")
+                        allocation_units = _finite_value(allocation_units - sell_units, "allocation units")
+                        allocation_rebalance_count += 1
             pending_signal = None
 
         if close_price is not None:
@@ -282,9 +323,16 @@ def calculate_strategy_backtest(
             equity_curve.append({
                 "date": trade_date,
                 "equity": _finite_value(cash + units * close_price, "equity"),
+                "allocation_equity": _finite_value(allocation_cash + allocation_units * close_price, "allocation equity"),
+                "allocation_position_ratio": _finite_value(
+                    allocation_units * close_price / (allocation_cash + allocation_units * close_price),
+                    "allocation position ratio",
+                ) if allocation_cash + allocation_units * close_price else None,
                 "benchmark_equity": benchmark_equity,
                 "positioned": units > 0,
             })
+            allocation_equities.append(equity_curve[-1]["allocation_equity"])
+            allocation_exposures.append(equity_curve[-1]["allocation_position_ratio"] or 0.0)
         else:
             messages.append(f"{trade_date} 缺少有效收盘价，无法估值")
 
@@ -308,6 +356,15 @@ def calculate_strategy_backtest(
         "win_rate": sum(value > 0 for value in realized_returns) / len(realized_returns) if realized_returns else None,
         "average_holding_days": sum(completed_holding_days) / len(completed_holding_days) if completed_holding_days else None,
     }
+    allocation_total_return = _finite_value(allocation_equities[-1] / initial_cash - 1, "allocation total return")
+    allocation_summary = {
+        "ending_equity": allocation_equities[-1],
+        "total_return": allocation_total_return,
+        "annualized_return": _annualized_return(allocation_total_return, config["start_date"], config["end_date"]),
+        "max_drawdown": _drawdown(allocation_equities),
+        "rebalance_count": allocation_rebalance_count,
+        "average_exposure": sum(allocation_exposures) / len(allocation_exposures) if allocation_exposures else None,
+    }
     benchmark = None
     if benchmark_units is not None:
         benchmark_total_return = _finite_value(benchmark_equities[-1] / initial_cash - 1, "benchmark total return")
@@ -324,6 +381,7 @@ def calculate_strategy_backtest(
     return {
         "config": config,
         "summary": summary,
+        "allocation_summary": allocation_summary,
         "benchmark": benchmark,
         "equity_curve": equity_curve,
         "trades": trades,

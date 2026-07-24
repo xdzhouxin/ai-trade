@@ -52,6 +52,7 @@ PYTHONPATH=backend python3 -m unittest discover -s backend/tests -v
 - `GET /api/indices`
 - `GET /api/indices/{code}/bars`
 - `GET /api/indices/{code}/indicators`
+- `GET /api/indices/{code}/score`
 - `GET /api/screenings`
 - `POST /api/jobs/sync`
 - `POST /api/jobs/analyze`

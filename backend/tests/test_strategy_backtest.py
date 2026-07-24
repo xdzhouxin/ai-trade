@@ -37,6 +37,21 @@ class StrategyBacktestTests(unittest.TestCase):
         self.assertEqual(trade["trade_date"], daily_bars[1].trade_date)
         self.assertEqual(trade["price"], 101)
 
+    def test_allocation_strategy_keeps_partial_exposure_on_low_scores(self):
+        daily_bars = bars((100, 100), (100, 110), (110, 120))
+
+        result = calculate_strategy_backtest(
+            [snapshot(daily_bars[0].trade_date, 20)], daily_bars,
+            initial_cash=100_000, fee_rate=0, slippage_rate=0,
+        )
+
+        self.assertEqual(result["trades"], [])
+        self.assertAlmostEqual(result["summary"]["total_return"], 0)
+        self.assertGreater(result["allocation_summary"]["total_return"], 0)
+        self.assertEqual(result["allocation_summary"]["rebalance_count"], 1)
+        self.assertGreater(result["equity_curve"][1]["allocation_position_ratio"], 0.5)
+        self.assertLess(result["equity_curve"][1]["allocation_position_ratio"], 0.55)
+
     def test_opposite_signal_trades_once_and_repeated_same_side_signals_are_ignored(self):
         daily_bars = bars((100, 100), (100, 100), (100, 100), (110, 110), (110, 110), (110, 110))
         snapshots = [

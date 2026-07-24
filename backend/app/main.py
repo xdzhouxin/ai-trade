@@ -13,8 +13,8 @@ from app.db import SessionLocal, init_db
 from app.config import settings
 from app.models import AnalysisHit, AnalysisRun, DailyBar, Index, Indicator, IndexScoreSnapshot
 from app.providers import AkShareProvider
-from app.schemas import BarResponse, IndexResponse, IndexScoreHistoryResponse, IndexScoreResponse, IndexStrategyBacktestResponse, IndicatorResponse, JobResponse, ScoreBacktestResponse
-from app.scoring import calculate_index_score
+from app.schemas import BarResponse, IndexResponse, IndexScoreHistoryResponse, IndexScoreResponse, IndexStrategyBacktestResponse, IndicatorResponse, JobResponse, ScoreBacktestResponse, ScoreModelResponse
+from app.scoring import DEFAULT_ALGORITHM_VERSION, SCORE_ALGORITHM_MODELS, SUPPORTED_ALGORITHM_VERSIONS, calculate_index_score
 from app.score_backtest import calculate_score_backtest
 from app.services import analyze_indices, calculate_indicators, choose_sync_start, persist_score_history, seed_indices, sync_index
 from app.strategy_backtest import DEFAULT_FEE_RATE, DEFAULT_INITIAL_CASH, DEFAULT_SLIPPAGE_RATE, calculate_strategy_backtest
@@ -29,6 +29,13 @@ def get_session():
         yield session
     finally:
         session.close()
+
+
+def normalize_algorithm_version(algorithm_version: str) -> str:
+    version = algorithm_version.lower()
+    if version not in SUPPORTED_ALGORITHM_VERSIONS:
+        raise HTTPException(status_code=422, detail=f"unsupported algorithm_version: {algorithm_version}")
+    return version
 
 
 @app.on_event("startup")
@@ -53,6 +60,11 @@ def list_indices(session: Session = Depends(get_session)):
         latest = session.scalar(select(DailyBar).where(DailyBar.index_id == index.id).order_by(DailyBar.trade_date.desc()))
         result.append(IndexResponse(code=index.code, name=index.name, market=index.market, latest_date=latest.trade_date if latest else None, latest_close=latest.close if latest else None))
     return result
+
+
+@app.get("/api/score-models", response_model=list[ScoreModelResponse])
+def list_score_models():
+    return [ScoreModelResponse(**model) for model in SCORE_ALGORITHM_MODELS]
 
 
 def find_index(code: str, session: Session) -> Index:
@@ -85,17 +97,23 @@ def get_indicators(code: str, from_: Optional[date] = Query(None, alias="from"),
 
 
 @app.get("/api/indices/{code}/score", response_model=IndexScoreResponse)
-def get_index_score(code: str, session: Session = Depends(get_session)):
+def get_index_score(code: str, algorithm_version: str = DEFAULT_ALGORITHM_VERSION, session: Session = Depends(get_session)):
+    if not isinstance(algorithm_version, str):
+        session = algorithm_version
+        algorithm_version = DEFAULT_ALGORITHM_VERSION
+    algorithm_version = normalize_algorithm_version(algorithm_version)
     index = find_index(code, session)
     snapshot = session.scalar(
         select(IndexScoreSnapshot)
         .where(IndexScoreSnapshot.index_id == index.id)
+        .where(IndexScoreSnapshot.algorithm_version == algorithm_version)
         .order_by(IndexScoreSnapshot.trade_date.desc())
     )
     if snapshot:
         return IndexScoreResponse(
             code=index.code,
             name=index.name,
+            algorithm_version=snapshot.algorithm_version or DEFAULT_ALGORITHM_VERSION,
             score_date=snapshot.trade_date,
             available=True,
             total_score=snapshot.total_score,
@@ -104,7 +122,7 @@ def get_index_score(code: str, session: Session = Depends(get_session)):
             factors=json.loads(snapshot.factors_json),
         )
     bars = list(session.scalars(select(DailyBar).where(DailyBar.index_id == index.id).order_by(DailyBar.trade_date)))
-    score = calculate_index_score(bars)
+    score = calculate_index_score(bars, algorithm_version=algorithm_version)
     return IndexScoreResponse(
         code=index.code,
         name=index.name,
@@ -114,15 +132,21 @@ def get_index_score(code: str, session: Session = Depends(get_session)):
 
 
 @app.get("/api/indices/{code}/score/history", response_model=IndexScoreHistoryResponse)
-def get_index_score_history(code: str, session: Session = Depends(get_session)):
+def get_index_score_history(code: str, algorithm_version: str = DEFAULT_ALGORITHM_VERSION, session: Session = Depends(get_session)):
+    if not isinstance(algorithm_version, str):
+        session = algorithm_version
+        algorithm_version = DEFAULT_ALGORITHM_VERSION
+    algorithm_version = normalize_algorithm_version(algorithm_version)
     index = find_index(code, session)
-    snapshots = list(session.scalars(select(IndexScoreSnapshot).where(IndexScoreSnapshot.index_id == index.id).order_by(IndexScoreSnapshot.trade_date)))
+    snapshots = list(session.scalars(select(IndexScoreSnapshot).where(IndexScoreSnapshot.index_id == index.id, IndexScoreSnapshot.algorithm_version == algorithm_version).order_by(IndexScoreSnapshot.trade_date)))
     return IndexScoreHistoryResponse(
         code=index.code,
         name=index.name,
+        algorithm_version=algorithm_version,
         items=[
             {
                 "date": snapshot.trade_date,
+                "algorithm_version": snapshot.algorithm_version or DEFAULT_ALGORITHM_VERSION,
                 "available": True,
                 "total_score": snapshot.total_score,
                 "action": snapshot.action,
@@ -139,11 +163,13 @@ def get_index_strategy_backtest(
     code: str,
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
+    algorithm_version: str = DEFAULT_ALGORITHM_VERSION,
     initial_cash: float = DEFAULT_INITIAL_CASH,
     fee_rate: float = DEFAULT_FEE_RATE,
     slippage_rate: float = DEFAULT_SLIPPAGE_RATE,
     session: Session = Depends(get_session),
 ):
+    algorithm_version = normalize_algorithm_version(algorithm_version)
     if start_date and end_date and start_date > end_date:
         raise HTTPException(status_code=422, detail="start_date must not be after end_date")
     index = find_index(code, session)
@@ -151,6 +177,7 @@ def get_index_strategy_backtest(
         session.scalars(
             select(IndexScoreSnapshot)
             .where(IndexScoreSnapshot.index_id == index.id)
+            .where(IndexScoreSnapshot.algorithm_version == algorithm_version)
             .order_by(IndexScoreSnapshot.trade_date)
         )
     )
@@ -173,16 +200,20 @@ def get_index_strategy_backtest(
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    return IndexStrategyBacktestResponse(code=index.code, name=index.name, **result)
+    return IndexStrategyBacktestResponse(code=index.code, name=index.name, algorithm_version=algorithm_version, **result)
 
 
 @app.get("/api/score-backtest", response_model=ScoreBacktestResponse)
-def get_score_backtest(session: Session = Depends(get_session)):
+def get_score_backtest(algorithm_version: str = DEFAULT_ALGORITHM_VERSION, session: Session = Depends(get_session)):
+    if not isinstance(algorithm_version, str):
+        session = algorithm_version
+        algorithm_version = DEFAULT_ALGORITHM_VERSION
+    algorithm_version = normalize_algorithm_version(algorithm_version)
     snapshots = list(
         session.scalars(
             select(IndexScoreSnapshot)
             .join(Index, IndexScoreSnapshot.index_id == Index.id)
-            .where(Index.enabled.is_(True))
+            .where(Index.enabled.is_(True), IndexScoreSnapshot.algorithm_version == algorithm_version)
             .order_by(IndexScoreSnapshot.index_id, IndexScoreSnapshot.trade_date)
         )
     )

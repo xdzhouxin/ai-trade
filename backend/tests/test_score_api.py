@@ -7,7 +7,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.db import Base
-from app.main import get_index_score, get_index_score_history, get_index_strategy_backtest, get_score_backtest
+from app.main import get_index_score, get_index_score_history, get_index_strategy_backtest, get_score_backtest, list_score_models
 from app.models import DailyBar, Index, IndexScoreSnapshot
 
 
@@ -27,6 +27,13 @@ class ScoreSession:
 
 
 class IndexScoreApiTests(unittest.TestCase):
+    def test_score_models_endpoint_returns_supported_versions(self):
+        response = list_score_models()
+
+        self.assertEqual([item.version for item in response], ["v2", "v3"])
+        self.assertEqual(response[0].label, "V2")
+        self.assertTrue(response[0].is_default)
+
     def test_score_endpoint_returns_current_index_score_details(self):
         index = Index(id=1, code="000300", name="沪深300", market="CN")
         bars = [
@@ -106,7 +113,7 @@ class IndexScoreApiTests(unittest.TestCase):
 
         response = get_score_backtest(ScoreSession(index, bars, [snapshot]))
 
-        self.assertEqual(response.algorithm_version, "V2")
+        self.assertEqual(response.algorithm_version, "v2")
         self.assertEqual(response.holding_days, 20)
         self.assertEqual([item.key for item in response.bands], ["0-39", "40-59", "60-79", "80-100"])
         self.assertEqual(response.bands[-1].sample_count, 1)
@@ -183,9 +190,13 @@ class IndexScoreApiTests(unittest.TestCase):
 
         self.assertEqual(response.code, "000300")
         self.assertEqual(response.name, "沪深300")
+        self.assertEqual(response.algorithm_version, "v2")
         self.assertEqual(response.config.initial_cash, 50_000)
         self.assertEqual(response.config.rules.version, "V2")
         self.assertEqual(response.summary.trade_count, 1)
+        self.assertIsNotNone(response.allocation_summary)
+        self.assertEqual(response.allocation_summary.rebalance_count, 1)
+        self.assertIsNotNone(response.equity_curve[-1].allocation_equity)
         self.assertEqual(response.trades[0].signal_date, bars[0].trade_date)
         self.assertEqual(response.trades[0].trade_date, bars[1].trade_date)
         self.assertEqual(response.equity_curve[-1].date, bars[-1].trade_date)
